@@ -271,7 +271,7 @@ CPU ${cpu}% ${cpubar}
 | Keep it above other windows | `own_window_type override` |
 | Let clicks pass through it | `click_through yes` (the right-click menu then only works from the tray icon) |
 | Update less often | `update_interval 2` |
-| Show only some drives | Replace the `${for_each_drive}` block with one line per drive, e.g. `${fs_used D:\}` and `${fs_bar 6,0 D:\}` |
+| Show only some drives | Replace the `${for_each_drive}` block with one line per drive, e.g. `${fs_used D:\}` and `${fs_bar 6,0 D:\}`. A line that names a drive is left out while that drive isn't connected (see `hide_missing_drives`) |
 | Leave out mapped network drives and DVD drives | `${for_each_drive local}` |
 | Show temperatures in Fahrenheit | `temperature_unit fahrenheit` (write `${temp_unit}` after a temperature to get °F/°C to match) |
 | Right-align part of a line | `Label${alignr}value` |
@@ -360,6 +360,7 @@ against the BIOS. Delete lines for fans you don't have plugged in.
 | `sensors_url` | `http://127.0.0.1:8086/data.json` | Where the sensor service is. Any server with LibreHardwareMonitor's `data.json` format works |
 | `temp_bar_max` | 100 | °C that fill a temperature bar or graph (always °C, whatever `temperature_unit` says) |
 | `temperature_unit` | celsius | `fahrenheit` (or `f`) shows every temperature value in °F |
+| `hide_missing_drives` | yes | Leaves out every line that names a drive which isn't connected (an unplugged USB drive, a disconnected mapped drive, an empty DVD drive), e.g. `${fs_used D:\}`, `${fs_bar 6,0 D:\}` or `${diskio_read D:}`. The line comes back within about 5 seconds of the drive returning. `no` shows those lines with `N/A` instead. `${for_each_drive}` only lists connected drives either way |
 | `logging` | yes | `no` stops writing `congee.log`. The tray menu's **Logging** item changes this for you |
 | `rendering` | software | .NET edition only. `software` draws with the CPU instead of setting up Direct3D on the graphics card, which saves about 30 MB in Task Manager (about 50 MB committed) with the same look and no extra CPU for a widget this size. It works the same on AMD, NVIDIA and Intel graphics. `hardware` draws with the graphics card. Takes effect when congee restarts |
 

@@ -193,6 +193,7 @@ DEFAULTS = {
     "sensors_url": "http://127.0.0.1:8086/data.json",  # congee's sensor service (congee-sensors)
     "temp_bar_max": "100",  # °C that count as a full tempbar/tempgraph
     "temperature_unit": "celsius",  # or fahrenheit: how temperature values are shown
+    "hide_missing_drives": "yes",  # leave out lines naming a drive that isn't connected (fs_*, diskio*)
     "gpu": "auto",  # which GPU the gpu_* variables read: auto, 0/1/..., or part of its name
     "logging": "yes",  # write congee.log (starts, stops, crashes) to %APPDATA%\congee
     "rendering": "software",  # .NET edition only: draw with the CPU or the graphics card; Tk always uses GDI
@@ -761,10 +762,14 @@ def scan_drives(slow: bool = True) -> list[dict]:
 
 
 class DriveIO:
-    r"""Read/write bytes per second per drive letter, from Windows' performance counters:
-    LogicalDisk(C:) for local, USB and DVD drives and SMB Client Shares(\server\share) for
-    mapped SMB drives. NFS and WebDAV drives have no such counter (rate() gives None).
-    A drive's counters are added the first time it's asked for; all are read once per tick."""
+    r"""Read/write bytes per second per drive letter. Local, USB and DVD drives: the volume's
+    own byte counts (IOCTL_DISK_PERFORMANCE, through a fresh handle every tick). Windows'
+    LogicalDisk counters come from the same place, but they're computed by a DLL loaded into
+    the reading process, and after sleep or a USB disk re-appearing it can go stale for good:
+    every drive then showed the all-disks total. Mapped SMB drives: SMB Client
+    Shares(\server\share). NFS and WebDAV drives have neither (rate() gives None).
+    LogicalDisk(C:) is the fallback for a volume that can't be read directly.
+    A drive is set up the first time it's asked for; all are read once per tick."""
     NO_INSTANCE = 0x800007D1  # PDH_CSTATUS_NO_INSTANCE
 
     class _Value(ctypes.Structure):  # PDH_FMT_COUNTERVALUE with PDH_FMT_DOUBLE
@@ -782,6 +787,26 @@ class DriveIO:
                 pass
         self.counters: dict[tuple, tuple | None] = {}  # (root, share) -> (read, write) counter handles
         self.rates: dict[tuple, tuple[float, float] | None] = {}
+        self.volumes: dict[tuple, tuple[int, int, float] | None] = {}  # (root, "") -> last (read, write, time)
+
+    @staticmethod
+    def volume_bytes(drive: str) -> tuple[int, int] | None:
+        """Total bytes read and written on a volume ("D:") since it was mounted, or None.
+        Opening it with no access rights needs no admin and doesn't touch the disk."""
+        k32 = ctypes.windll.kernel32
+        k32.CreateFileW.restype = wt.HANDLE
+        h = k32.CreateFileW("\\\\.\\" + drive, 0, 3, None, 3, 0, None)  # share read/write, OPEN_EXISTING
+        if h is None or h == wt.HANDLE(-1).value:
+            return None
+        try:
+            buf = (ctypes.c_longlong * 11)()  # DISK_PERFORMANCE: BytesRead, BytesWritten first
+            n = wt.DWORD()
+            if not k32.DeviceIoControl(wt.HANDLE(h), 0x70020, None, 0, buf, ctypes.sizeof(buf),
+                                       ctypes.byref(n), None) or n.value < 16:
+                return None
+            return buf[0], buf[1]
+        finally:
+            k32.CloseHandle(wt.HANDLE(h))
 
     def _add(self, path: str):
         h = wt.HANDLE()
@@ -789,9 +814,15 @@ class DriveIO:
 
     def rate(self, root: str, share: str = "") -> tuple[float, float] | None:
         r"""(read, write) bytes/s for a drive root ("C:\"); share is the \\server\share of a mapped drive."""
+        key = (root, share)
+        if key in self.rates:
+            return self.rates[key]
+        if IS_WINDOWS and not share and (b := self.volume_bytes(root[:2])):
+            self.volumes[key] = (b[0], b[1], time.monotonic())
+            self.rates[key] = (0.0, 0.0)  # real values from the next tick on
+            return self.rates[key]
         if self.pdh is None:
             return None
-        key = (root, share)
         if key not in self.counters:
             if share:
                 obj, inst, names = "SMB Client Shares", share[1:], ("Read Bytes/sec", "Write Bytes/sec")
@@ -806,6 +837,18 @@ class DriveIO:
         return self.rates.get(key)
 
     def collect(self):
+        now = time.monotonic()
+        for key, prev in list(self.volumes.items()):
+            cur = self.volume_bytes(key[0][:2])
+            if cur is None:  # drive unplugged
+                self.volumes[key] = self.rates[key] = None
+                continue
+            if prev and now > prev[2]:  # counts restart when a drive is plugged back in: 0 for that tick
+                dt = now - prev[2]
+                self.rates[key] = (max(cur[0] - prev[0], 0) / dt, max(cur[1] - prev[1], 0) / dt)
+            else:
+                self.rates[key] = (0.0, 0.0)
+            self.volumes[key] = (cur[0], cur[1], now)
         if self.pdh is None or not self.counters:
             return
         self.pdh.PdhCollectQueryData(self.query)
@@ -1538,6 +1581,11 @@ class Evaluator:
         lines: list[list] = [[]]
         stack: list[tuple[bool, bool]] = []
         active = True
+        # Lines that name a drive which isn't connected (an unplugged USB drive, a disconnected
+        # mapped drive, a DVD drive without a disc) are left out, and come back when it is.
+        hide_missing = yes(cfg.get("hide_missing_drives", "yes"))
+        connected = {d["root"] for d in self.st.drives()} if hide_missing else set()
+        hidden: set[int] = set()
 
         def add_text(s: str):
             for i, part in enumerate(s.split("\n")):
@@ -1573,6 +1621,10 @@ class Evaluator:
                 continue
             if not active:
                 continue
+            if hide_missing:
+                named = self.named_drive(name, args)
+                if named and named not in connected:  # e.g. ${fs_used D:\} while USB drive D: is unplugged
+                    hidden.add(len(lines) - 1)
 
             if name == "color":
                 color = norm_color(args) if args else default_color
@@ -1599,7 +1651,20 @@ class Evaluator:
             else:
                 v = self.text_value(name, args)
                 add_text(raw if v is None else v)
+        for i in sorted(hidden, reverse=True):
+            del lines[i]
         return lines
+
+    def named_drive(self, name: str, args: str) -> str | None:
+        r"""The drive root ("D:\") a drive variable names in its arguments, e.g. ${fs_used D:\},
+        ${fs_bar 6,0 D:\} or ${diskio_read D:}; None if it names none (it then uses the
+        for_each_drive drive or a default, which are always there)."""
+        if not (name.startswith("fs_") or name.startswith("diskio")):
+            return None
+        path = self.widget_args(args, 0)[3] if name in ("fs_bar", "fs_bar_free") else args.strip()
+        if len(path) >= 2 and path[1] == ":" and path[0].isascii() and path[0].isalpha():
+            return path[0].upper() + ":\\"
+        return None
 
 
 # --------------------------------------------------------------------------

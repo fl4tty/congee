@@ -25,7 +25,7 @@
 #else
   #define AppName "congee"
 #endif
-#define AppVersion "1.3.1"
+#define AppVersion "1.3.2"
 
 [Setup]
 #ifdef TEST_INSTANCE

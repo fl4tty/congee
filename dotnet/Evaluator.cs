@@ -404,6 +404,11 @@ public sealed class Evaluator(Stats st, Dictionary<string, string> cfg, double s
         var lines = new List<List<Seg>> { new() };
         var stack = new Stack<(bool parent, bool taken)>();
         bool active = true;
+        // Lines that name a drive which isn't connected (an unplugged USB drive, a disconnected
+        // mapped drive, a DVD drive without a disc) are left out, and come back when it is.
+        bool hideMissing = Config.Yes(cfg.GetValueOrDefault("hide_missing_drives", "yes"));
+        var connected = hideMissing ? st.Drives().Select(d => d.Root).ToHashSet() : [];
+        var hidden = new HashSet<int>();
 
         void AddText(string s)
         {
@@ -445,6 +450,8 @@ public sealed class Evaluator(Stats st, Dictionary<string, string> cfg, double s
                 continue;
             }
             if (!active) continue;
+            if (hideMissing && NamedDrive(name, args) is { } named && !connected.Contains(named))
+                hidden.Add(lines.Count - 1);  // e.g. ${fs_used D:\} while the USB drive D: is unplugged
 
             if (name == "color") color = args.Length > 0 ? Config.NormColor(args) : defaultColor;
             else if (Regex.IsMatch(name, @"^color\d$")) color = Config.NormColor(cfg.GetValueOrDefault(name, defaultColor));
@@ -462,6 +469,18 @@ public sealed class Evaluator(Stats st, Dictionary<string, string> cfg, double s
             }
             else AddText(TextValue(name, args) ?? tok.Text);
         }
+        foreach (int i in hidden.OrderDescending()) lines.RemoveAt(i);
         return lines;
+    }
+
+    /// <summary>The drive root ("D:\") a drive variable names in its arguments, e.g. ${fs_used D:\},
+    /// ${fs_bar 6,0 D:\} or ${diskio_read D:}; null if it names none (it then uses the
+    /// for_each_drive drive or a default, which are always there).</summary>
+    string? NamedDrive(string name, string args)
+    {
+        if (!name.StartsWith("fs_") && !name.StartsWith("diskio")) return null;
+        string path = name is "fs_bar" or "fs_bar_free" ? WidgetArgs(args, 0).src : args.Trim();
+        return path.Length >= 2 && path[1] == ':' && char.IsAsciiLetter(path[0])
+            ? char.ToUpperInvariant(path[0]) + ":\\" : null;
     }
 }

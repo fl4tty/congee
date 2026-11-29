@@ -37,6 +37,7 @@ public static class Config
         ["temp_bar_max"] = "100",          // °C that count as a full tempbar/tempgraph
         ["temperature_unit"] = "celsius",  // or fahrenheit: how temperature values are shown
         ["gpu"] = "auto",
+        ["hide_missing_drives"] = "yes",   // leave out lines naming a drive that isn't connected (fs_*, diskio*)
         ["logging"] = "yes",               // write congee.log (starts, stops, crashes) to %APPDATA%\congee
         ["rendering"] = "software",        // draw with the CPU (software) or the graphics card (hardware); needs a restart
     };

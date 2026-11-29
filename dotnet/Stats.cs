@@ -195,13 +195,39 @@ public sealed class Stats
     /// <summary>Waits for the first background drive scan (network/DVD drives); for --once.</summary>
     public void WaitForDrives(TimeSpan timeout) => driveScanner.Wait(timeout);
 
-    // ---- per-drive read/write: LogicalDisk(C:) for local, USB and DVD drives, SMB Client
-    // Shares(\server\share) for mapped SMB drives. NFS/WebDAV drives have no such counter.
+    // ---- per-drive read/write. Local, USB and DVD drives: the volume's own byte counts
+    // (IOCTL_DISK_PERFORMANCE, read through a fresh handle every tick). That's the source of
+    // Windows' LogicalDisk counters too, but those are computed by a DLL loaded into the reading
+    // process, and after sleep or a USB disk re-appearing it can go stale for the rest of the
+    // process's life: every drive then showed the all-disks total. Mapped SMB drives: SMB Client
+    // Shares(\\server\share). NFS/WebDAV drives have neither. LogicalDisk(C:) is the fallback
+    // for a drive whose volume can't be read directly.
     readonly Dictionary<string, (PerformanceCounter read, PerformanceCounter write)?> driveIo = [];
+    readonly Dictionary<string, (long read, long write, double t)?> volumePrev = [];
     readonly Dictionary<string, (double read, double write)?> driveIoRate = [];
 
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFile(
+        string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool DeviceIoControl(Microsoft.Win32.SafeHandles.SafeFileHandle h, uint code,
+        IntPtr inBuf, int inLen, byte[] outBuf, int outLen, out int returned, IntPtr overlapped);
+
+    /// <summary>Total bytes read and written on a volume ("D:") since it was mounted, or null.
+    /// Opening it with no access rights needs no admin and doesn't touch the disk.</summary>
+    static (long read, long write)? VolumeBytes(string drive)
+    {
+        const uint IOCTL_DISK_PERFORMANCE = 0x70020, SHARE_RW = 3, OPEN_EXISTING = 3;
+        using var h = CreateFile(@"\\.\" + drive, 0, SHARE_RW, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
+        if (h.IsInvalid) return null;
+        var buf = new byte[88];  // DISK_PERFORMANCE: BytesRead, BytesWritten first
+        if (!DeviceIoControl(h, IOCTL_DISK_PERFORMANCE, IntPtr.Zero, 0, buf, buf.Length, out int n, IntPtr.Zero) || n < 16)
+            return null;
+        return (BitConverter.ToInt64(buf, 0), BitConverter.ToInt64(buf, 8));
+    }
+
     /// <summary>(read, write) bytes/s of one drive ("D:" or "D:\"), or null if Windows can't tell.
-    /// A drive's counters are created the first time it's asked for and read once per tick.</summary>
+    /// A drive is set up the first time it's asked for and read once per tick.</summary>
     public (double read, double write)? DiskIo(string path)
     {
         if (path.Length < 2 || path[1] != ':') return null;
@@ -214,26 +240,42 @@ public sealed class Stats
             if (share.Length == 0) return null;
         }
         string key = root + "|" + share;
-        if (!driveIo.ContainsKey(key))
+        if (driveIoRate.ContainsKey(key)) return driveIoRate[key];
+        driveIoRate[key] = (0, 0);  // real values from the next tick on
+        if (share.Length == 0 && VolumeBytes(root[..2]) is { } b)
         {
-            try
-            {
-                var (cat, inst, readName, writeName) = share.Length > 0
-                    ? ("SMB Client Shares", share[1..], "Read Bytes/sec", "Write Bytes/sec")
-                    : ("LogicalDisk", root[..2], "Disk Read Bytes/sec", "Disk Write Bytes/sec");
-                var r = new PerformanceCounter(cat, readName, inst, readOnly: true);
-                var w = new PerformanceCounter(cat, writeName, inst, readOnly: true);
-                r.NextValue(); w.NextValue();  // first sample; rates come from the next one
-                driveIo[key] = (r, w);
-                driveIoRate[key] = (0, 0);
-            }
-            catch { driveIo[key] = null; driveIoRate[key] = null; }
+            volumePrev[key] = (b.read, b.write, Now);
+            return driveIoRate[key];
         }
-        return driveIoRate.GetValueOrDefault(key);
+        try
+        {
+            var (cat, inst, readName, writeName) = share.Length > 0
+                ? ("SMB Client Shares", share[1..], "Read Bytes/sec", "Write Bytes/sec")
+                : ("LogicalDisk", root[..2], "Disk Read Bytes/sec", "Disk Write Bytes/sec");
+            var r = new PerformanceCounter(cat, readName, inst, readOnly: true);
+            var w = new PerformanceCounter(cat, writeName, inst, readOnly: true);
+            r.NextValue(); w.NextValue();  // first sample; rates come from the next one
+            driveIo[key] = (r, w);
+        }
+        catch { driveIo[key] = null; driveIoRate[key] = null; }
+        return driveIoRate[key];
     }
 
     void SampleDriveIo()
     {
+        double now = Now;
+        foreach (var key in volumePrev.Keys.ToList())
+        {
+            var b = VolumeBytes(key[..2]);
+            if (b is not { } cur) { volumePrev[key] = null; driveIoRate[key] = null; continue; }  // drive unplugged
+            if (volumePrev[key] is { } prev && now > prev.t)
+            {
+                double dt = now - prev.t;  // counts restart when a drive is plugged back in: show 0 for that tick
+                driveIoRate[key] = (Math.Max(cur.read - prev.read, 0) / dt, Math.Max(cur.write - prev.write, 0) / dt);
+            }
+            else driveIoRate[key] = (0, 0);
+            volumePrev[key] = (cur.read, cur.write, now);
+        }
         foreach (var (key, c) in driveIo)
         {
             if (c is not { } pc) continue;

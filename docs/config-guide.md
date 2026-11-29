@@ -235,7 +235,10 @@ Use the name at the end (`${temp Core (Tctl/Tdie)}`, `${fan Fan #1}`) or any par
 (`${temp Tctl}`). See [Sensors in your config](https://github.com/fl4tty/congee#sensors-in-your-config) in the README for more.
 
 **Drives:** `${for_each_drive}` … `${endfor}` repeats its lines for every drive letter. For just one drive, use its
-letter: `${fs_used D:\}`, `${fs_bar 6,0 D:\}`, `${diskio D:}`.
+letter: `${fs_used D:\}`, `${fs_bar 6,0 D:\}`, `${diskio D:}`. Both ways handle USB and mapped drives coming and
+going: the loop only lists drives that are connected, and a line that names a drive is left out while that drive
+is unplugged, then comes back within about 5 seconds of plugging it in (`hide_missing_drives no` turns that off and
+shows `N/A` instead).
 
 **Programs** (`if_running`, `top`): the name in Task Manager's Details tab, with or without `.exe`.
 
